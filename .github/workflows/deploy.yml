@@ -1,0 +1,107 @@
+name: Deploy to GCP
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      REGION: us-central1
+      DB_PASSWORD: ${{ secrets.USERS_DB_PASSWORD }}
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+      WIF_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+      DEPLOYER_SERVICE_ACCOUNT: ${{ vars.GCP_DEPLOYER_SERVICE_ACCOUNT }}
+      API_DOMAIN: ${{ vars.API_DOMAIN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.DEPLOYER_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ env.PROJECT_ID }}
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+      - name: Validate deployment configuration
+        shell: bash
+        run: |
+          test -n "$PROJECT_ID" || { echo "GCP_PROJECT_ID is required"; exit 1; }
+          test -n "$TF_STATE_BUCKET" || { echo "TF_STATE_BUCKET is required"; exit 1; }
+          test -n "$DB_PASSWORD" || { echo "USERS_DB_PASSWORD secret is required"; exit 1; }
+          test -n "$WIF_PROVIDER" || { echo "GCP_WORKLOAD_IDENTITY_PROVIDER is required"; exit 1; }
+          test -n "$DEPLOYER_SERVICE_ACCOUNT" || { echo "GCP_DEPLOYER_SERVICE_ACCOUNT is required"; exit 1; }
+      - name: Initialize Terraform state
+        run: terraform -chdir=infra/terraform init -backend-config="bucket=$TF_STATE_BUCKET" -backend-config="prefix=cloud-native-blueprint"
+      - name: Provision database, secret, and image repository
+        shell: bash
+        run: |
+          terraform -chdir=infra/terraform apply -auto-approve \
+            -target=google_sql_database.users \
+            -target=google_secret_manager_secret.users_db_password \
+            -target=google_artifact_registry_repository.services \
+            -var="project_id=$PROJECT_ID" \
+            -var="users_image=us-docker.pkg.dev/cloudrun/container/hello" \
+            -var="analytics_image=us-docker.pkg.dev/cloudrun/container/hello"
+      - name: Set up application database credentials
+        shell: bash
+        run: |
+          gcloud sql users list --instance=cloud-native-mysql --format='value(name)' | grep -Fxq users_app || {
+            echo "Create users_app in Cloud SQL, grant it access to the users database, then rerun deployment."
+            exit 1
+          }
+          printf '%s' "$DB_PASSWORD" | gcloud secrets versions add users-db-password --data-file=-
+      - name: Configure Artifact Registry
+        run: gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
+      - name: Build and scan images
+        uses: docker/setup-buildx-action@v3
+      - name: Build users image
+        uses: docker/build-push-action@v6
+        with:
+          context: services/users
+          load: true
+          tags: ${{ env.REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/services/users:${{ github.sha }}
+      - name: Scan users image
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/services/users:${{ github.sha }}
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL
+      - name: Build analytics image
+        uses: docker/build-push-action@v6
+        with:
+          context: services/analytics
+          load: true
+          tags: ${{ env.REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/services/analytics:${{ github.sha }}
+      - name: Scan analytics image
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/services/analytics:${{ github.sha }}
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL
+      - name: Push images
+        shell: bash
+        run: |
+          docker push "$REGION-docker.pkg.dev/$PROJECT_ID/services/users:$GITHUB_SHA"
+          docker push "$REGION-docker.pkg.dev/$PROJECT_ID/services/analytics:$GITHUB_SHA"
+      - name: Plan and apply Terraform
+        shell: bash
+        run: |
+          terraform -chdir=infra/terraform plan -out=tfplan \
+            -var="project_id=$PROJECT_ID" \
+            -var="users_image=$REGION-docker.pkg.dev/$PROJECT_ID/services/users:$GITHUB_SHA" \
+            -var="analytics_image=$REGION-docker.pkg.dev/$PROJECT_ID/services/analytics:$GITHUB_SHA" \
+            -var="domain_name=${API_DOMAIN:-}"
+          terraform -chdir=infra/terraform apply -auto-approve tfplan

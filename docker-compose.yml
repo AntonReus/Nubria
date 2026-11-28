@@ -1,0 +1,80 @@
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-users}
+      MYSQL_USER: ${MYSQL_USER:-app}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-local-only-change-me}
+      MYSQL_ROOT_PASSWORD: local-root-only-change-me
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-u", "root", "-plocal-root-only-change-me"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  pubsub:
+    image: gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["gcloud beta emulators pubsub start --host-port=0.0.0.0:8085"]
+
+  pubsub-init:
+    image: cloud-native-blueprint-users:local
+    depends_on:
+      - pubsub
+    command: ["node", "dist/scripts/initPubsub.js"]
+    environment:
+      PUBSUB_PROJECT_ID: ${PUBSUB_PROJECT_ID:-local-project}
+      PUBSUB_EMULATOR_HOST: ${PUBSUB_EMULATOR_HOST:-pubsub:8085}
+      PUBSUB_TOPIC: user-events
+      PUBSUB_SUBSCRIPTION: analytics-events
+      ANALYTICS_PUSH_ENDPOINT: http://analytics:8000/events
+
+  analytics:
+    build:
+      context: ./services/analytics
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4318}
+      OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
+      OTEL_SERVICE_NAME: analytics-service
+      OTEL_TRACES_EXPORTER: otlp
+      OTEL_METRICS_EXPORTER: otlp
+    depends_on:
+      - pubsub-init
+
+  users:
+    image: cloud-native-blueprint-users:local
+    build:
+      context: ./services/users
+    ports:
+      - "${USERS_PORT:-3000}:3000"
+    environment:
+      PORT: "3000"
+      DB_HOST: mysql
+      DB_PORT: "3306"
+      DB_NAME: ${MYSQL_DATABASE:-users}
+      DB_USER: ${MYSQL_USER:-app}
+      DB_PASSWORD: ${MYSQL_PASSWORD:-local-only-change-me}
+      PUBSUB_PROJECT_ID: ${PUBSUB_PROJECT_ID:-local-project}
+      PUBSUB_TOPIC: user-events
+      PUBSUB_EMULATOR_HOST: ${PUBSUB_EMULATOR_HOST:-pubsub:8085}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4318}
+      OTEL_SERVICE_NAME: users-service
+    depends_on:
+      mysql:
+        condition: service_healthy
+      pubsub-init:
+        condition: service_completed_successfully
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.120.0
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    volumes:
+      - ./observability/otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
+    ports:
+      - "4317:4317"
+      - "4318:4318"
+
+volumes:
+  mysql-data:
